@@ -1,5 +1,6 @@
 if not game:IsLoaded() or not game.Loaded then game.Loaded:Wait() end
-getgenv().test = 35
+
+local BOUNTY_TEXT_OFFSET = 35 -- pixels above the head anchor for bounty text
 
 local Camera = workspace.CurrentCamera
 local LocalPlayer = game:GetService("Players").LocalPlayer
@@ -11,11 +12,18 @@ local Services = {
 
 local MainESP = {
     Container = {},
-    TracerOrigins = {
-        Top = Vector2.new(Camera.ViewportSize.X / 2, 0),
-        Middle = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2),
-        Bottom = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y),
-    },
+    TracerOrigins = setmetatable({}, {
+        __index = function(_, key)
+            local vs = workspace.CurrentCamera.ViewportSize
+            if key == "Top" then
+                return Vector2.new(vs.X / 2, 0)
+            elseif key == "Middle" then
+                return Vector2.new(vs.X / 2, vs.Y / 2)
+            elseif key == "Bottom" then
+                return Vector2.new(vs.X / 2, vs.Y)
+            end
+        end,
+    }),
     Options = {
 		Enabled = false,
 		Box = false,
@@ -934,7 +942,7 @@ local globalRenderConnection = Services.RunService.RenderStepped:Connect(functio
                     end)
                     
                     playerESP.Bounties.Text = format(player.DisplayName)
-                    playerESP.Bounties.Position = Vector2.new(infoX, topPos.Y - getgenv().test)
+                    playerESP.Bounties.Position = Vector2.new(infoX, topPos.Y - BOUNTY_TEXT_OFFSET)
                     playerESP.Bounties.Color = Color3.fromRGB(255, 255, 0)
                     playerESP.Bounties.Font = MainESP.Options.Font
                     playerESP.Bounties.Size = MainESP.Options.FontSize
@@ -985,82 +993,6 @@ local globalRenderConnection = Services.RunService.RenderStepped:Connect(functio
         end
     end
 end)
-
---[[ Game Compatibility ]]--
-local CompatibilityFuncs = {
-    [292439477] = function() -- Phantom Forces
-        for _, v in pairs(getgc(true)) do
-            if type(v) == "function" and islclosure(v) then
-                local constants = getconstants(v)
-                if getinfo(v).name == "gethealth" and table.find(constants, "alive") then
-                    MainESP.GetHealth = v
-                end
-            elseif type(v) == "table" and rawget(v, "getbodyparts") then
-                getgenv().PF_Replication = v
-            end
-        end
-        
-        Services.RunService.Stepped:Connect(function()
-            for _, player in pairs(Services.Players:GetPlayers()) do
-                if player ~= LocalPlayer then
-                    local body = getgenv().PF_Replication.getbodyparts(player)
-                    if body and rawget(body, "rootpart") then
-                        player.Character = body.rootpart.Parent
-                    else
-                        player.Character = nil
-                    end
-                end
-            end
-        end)
-    end,
-    
-    [286090429] = function() -- Arsenal
-        MainESP.GetHealth = function(player)
-            return player.NRPBS.Health.Value, 100
-        end
-    end,
-    
-    [142823291] = function() -- Murder Mystery 2
-        local murderTeam = Instance.new("Team")
-        murderTeam.Name = "Murderer"
-        murderTeam.TeamColor = BrickColor.new("Bright red")
-        murderTeam.Parent = game.Teams
-        
-        local sheriffTeam = Instance.new("Team")
-        sheriffTeam.Name = "Sheriff" 
-        sheriffTeam.TeamColor = BrickColor.new("Bright blue")
-        sheriffTeam.Parent = game.Teams
-        
-        local innocentTeam = Instance.new("Team")
-        innocentTeam.Name = "Innocent"
-        innocentTeam.TeamColor = BrickColor.new("Bright green")
-        innocentTeam.Parent = game.Teams
-        
-        task.spawn(function()
-            while true do
-                local success, playerData = pcall(function()
-                    return Services.ReplicatedStorage.GetPlayerData:InvokeServer()
-                end)
-                
-                if success and playerData then
-                    for _, player in pairs(Services.Players:GetPlayers()) do
-                        if playerData[player.Name] and playerData[player.Name].Role then
-                            player.Team = game.Teams[playerData[player.Name].Role]
-                        else
-                            player.Team = innocentTeam
-                        end
-                    end
-                end
-                task.wait(1)
-            end
-        end)
-    end,
-}
-
--- Apply game-specific compatibility
-if CompatibilityFuncs[game.PlaceId] then
-    CompatibilityFuncs[game.PlaceId]()
-end
 
 --[[ Player Management ]]--
 Services.Players.PlayerAdded:Connect(function(player)

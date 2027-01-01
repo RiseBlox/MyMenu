@@ -104,8 +104,6 @@ local cfg = {
         heliVerticalSpeed = 1,
         applyHeli = false,
         instantHeliPickup = false,
-        antiHeliDown = false,
-        infHeliHeight = false,
         motoSpeedMult = 0,
         motoSusMult = 0,
         tankTracksHeight = 0,
@@ -119,8 +117,6 @@ local cfg = {
         noEquipTime = false,
         alwaysHeadshot = false,
         instantBulletHit = false,
-        increaseTakedownDmg = false,
-        increaseForceFieldDmg = false,
         wallbang = false,
         shootThroughForceField = false,
         rocketInstantSeek = false,
@@ -130,7 +126,6 @@ local cfg = {
         freePistolSwat = false,
         fastTaser = false,
         fasterForceFieldReload = false,
-        antiForceFieldMiss = false,
         antiSmokeGrenadeEffect = false,
         antiSmokeGrenadeLimit = false,
         noBulletGravity = false,
@@ -140,6 +135,7 @@ local cfg = {
             includeTaser = false,
             includePlasma = false,
             radius = 50,
+            showFov = false,
         },
         arrestAura = false,
         melee = {
@@ -245,11 +241,8 @@ end
 
 function client_utils.setSniperScopeBlur(enabled)
     pcall(function()
-        if not enabled then
-            if game:GetService("Lighting"):FindFirstChild("ScopeBlur") then
-                game:GetService("Lighting").ScopeBlur.Enabled = false
-            end
-        end
+        local blur = game:GetService("Lighting"):FindFirstChild("ScopeBlur")
+        if blur then blur.Enabled = enabled end
     end)
 end
 
@@ -302,20 +295,6 @@ function client_utils.spamBatonSwordLunge()
                 task.wait(0.15)
             end
         end)
-    end)
-end
-
-function client_utils.launchArrestAura()
-    task.spawn(function()
-        while cfg.combat.arrestAura do
-            pcall(function()
-                local plr = getNearestPlayerNoCuffed()
-                if plr and attemptarrest then
-                    attemptarrest(Players:FindFirstChild(tostring(plr)))
-                end
-            end)
-            task.wait(0.15)
-        end
     end)
 end
 
@@ -406,23 +385,53 @@ end)
 
 local Fly_Up, Fly_Down = false, false
 
+local SILENT_RANGE = 300 -- studs
+
+local function isVisibleFrom(camPos, targetChar)
+    local thrp = targetChar and targetChar:FindFirstChild("HumanoidRootPart")
+    if not thrp then return false end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { lp.Character, targetChar }
+    return workspace:Raycast(camPos, thrp.Position - camPos, params) == nil
+end
+
 local function getNearestToCursor()
-    local mouse = lp:GetMouse()
+    local cam = workspace.CurrentCamera
+    local center = cam.ViewportSize / 2
+    local myHrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
     local nearestPlayer, nearestDist = nil, cfg.combat.silentAim.radius
     for _, p in pairs(Players:GetPlayers()) do
-        if p ~= lp and p.Character and p.Character:FindFirstChild("HumanoidRootPart") then
-            local screenPos, onScreen = workspace.CurrentCamera:WorldToViewportPoint(p.Character.HumanoidRootPart.Position)
-            if onScreen then
-                local dist = (Vector2.new(screenPos.X, screenPos.Y) - Vector2.new(mouse.X, mouse.Y)).Magnitude
-                if dist < nearestDist then
-                    nearestDist = dist
-                    nearestPlayer = p
+        if p ~= lp and p.Character then
+            local thrp = p.Character:FindFirstChild("HumanoidRootPart")
+            local isEnemy = not lp.Team or not p.Team or p.Team ~= lp.Team
+            if thrp and isEnemy and (not myHrp or (thrp.Position - myHrp.Position).Magnitude <= SILENT_RANGE) then
+                local screenPos, onScreen = cam:WorldToViewportPoint(thrp.Position)
+                if onScreen then
+                    local dist = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+                    if dist < nearestDist and (not cfg.combat.silentAim.wallcheck or isVisibleFrom(cam.CFrame.Position, p.Character)) then
+                        nearestDist = dist
+                        nearestPlayer = p
+                    end
                 end
             end
         end
     end
     return nearestPlayer
 end
+
+-- FOV ring at screen center, drawn with the ESP library's circle helper (created lazily once ESP has loaded)
+local FOVCircle
+RunService.RenderStepped:Connect(function()
+    if not MainESP then return end
+    if not FOVCircle then FOVCircle = MainESP.CreateCircle() end
+    local active = cfg.combat.silentAim.enabled and cfg.combat.silentAim.showFov
+    FOVCircle.Visible = active and true or false
+    if active then
+        FOVCircle.Position = MainESP.TracerOrigins.Middle
+        FOVCircle.Radius = cfg.combat.silentAim.radius
+    end
+end)
 
 local function getNearestPlayerNoCuffed()
     local hrp = getHRP()
@@ -443,15 +452,41 @@ local function getNearestPlayerNoCuffed()
     return nearest
 end
 
+-- Constant capture: originals are read once, before the first write, and restored from there.
+local ORIG_CONST, ORIG_CONST_REF = {}, {}
+local function captureConst(key, fn, idx)
+    if not fn then return nil end
+    if ORIG_CONST[key] == nil then
+        local ok, val = pcall(getconstant, fn, idx)
+        if ok and val ~= nil then
+            ORIG_CONST[key] = val
+            ORIG_CONST_REF[key] = { fn = fn, idx = idx }
+        end
+    end
+    return ORIG_CONST[key]
+end
+local function setConstTo(key, fn, idx, value)
+    if captureConst(key, fn, idx) == nil then return end
+    setconstant(fn, idx, value)
+end
+local function setConstOffset(key, fn, idx, offset)
+    local base = captureConst(key, fn, idx)
+    if type(base) ~= "number" then return end
+    setconstant(fn, idx, base + offset)
+end
+local function restoreConst(key, fn, idx)
+    local base = ORIG_CONST[key]
+    if fn and base ~= nil then setconstant(fn, idx, base) end
+end
+local ORIG_FIRE_RATE = client.militaryturretconst and client.militaryturretconst.FIRE_RATE
+local ORIG_SEEK_LOCK = client.rocketconsts and client.rocketconsts.SEEKING_LOCK_MIN_DURATION
+
+-- Resolvers from codecoat.txt (same build assumption as the rest of this file)
 pcall(function()
-    local gmt = getrawmetatable(game)
-    setreadonly(gmt, false)
-    local oldIndex = gmt.__index
-    gmt.__index = newcclosure(function(self, b)
-        if b == "WalkSpeed" then return 16 end
-        if b == "JumpPower"  then return 50 end
-        return oldIndex(self, b)
-    end)
+    client.gethrowablesmokegrenade = getupvalue(require(game:GetService("ReplicatedStorage").Game.Item.SmokeGrenade).ShootBegin, 1)
+end)
+pcall(function()
+    client.getnearestplayer = getupvalue(require(game:GetService("ReplicatedStorage").Home.HomeItem.Fabricate.Turret).setup, 12)
 end)
 
 pcall(function()
@@ -473,7 +508,7 @@ pcall(function()
 end)
 
 pcall(function()
-    client.itemgun.Shoot = function(self, a)
+    client.itemgun.Shoot = function(self, ...)
         if cfg.combat.silentAim.enabled then
             local nearest = getNearestToCursor()
             local hrp = nearest and nearest.Character and nearest.Character:FindFirstChild("HumanoidRootPart")
@@ -485,7 +520,10 @@ pcall(function()
         local oldIgnore     = self.BulletEmitter.IgnoreList
         self.BulletEmitter.LastUpdate  = cfg.combat.instantBulletHit and -9e9 or oldLastUpdate
         self.BulletEmitter.IgnoreList  = cfg.combat.wallbang and {workspace} or oldIgnore
-        backups.shoot(self, a)
+        local ok, err = pcall(backups.shoot, self, ...)
+        self.BulletEmitter.LastUpdate  = oldLastUpdate
+        self.BulletEmitter.IgnoreList  = oldIgnore
+        if not ok then error(err, 0) end
     end
 end)
 
@@ -587,12 +625,15 @@ end)
 
 pcall(function()
     local blacklisted = {"Rob","Hack","Open Crate","Break In","Pull Lever","Place TNT"}
-    client.circleac.Press = function()
-        local spec = getupvalue(backups.circleactionpress, 1).Spec
-        if cfg.player.noCircleWait and spec and not table.find(blacklisted, spec.Name) then
-            spec:Callback(true)
+    client.circleac.Press = function(...)
+        if cfg.player.noCircleWait then
+            local ok, up = pcall(getupvalue, backups.circleactionpress, 1)
+            local spec = ok and type(up) == "table" and up.Spec or nil
+            if spec and not table.find(blacklisted, spec.Name) then
+                pcall(spec.Callback, spec, true)
+            end
         end
-        return backups.circleactionpress()
+        return backups.circleactionpress(...)
     end
 end)
 
@@ -630,10 +671,11 @@ task.spawn(function()
             if not hrp then return end
             if cfg.player.fly then
                 workspace.Gravity = 0
-                if Fly_Up   then hrp.Velocity = Vector3.new(hrp.Velocity.X, 40, hrp.Velocity.Z) end
-                if Fly_Down  then hrp.Velocity = Vector3.new(hrp.Velocity.X, -40, hrp.Velocity.Z) end
-                if not Fly_Up and not Fly_Down and hrp.Velocity.Y ~= 0 then
-                    hrp.Velocity = Vector3.new(hrp.Velocity.X, 0, hrp.Velocity.Z)
+                local av = hrp.AssemblyLinearVelocity
+                if Fly_Up   then hrp.AssemblyLinearVelocity = Vector3.new(av.X, 40, av.Z) end
+                if Fly_Down  then hrp.AssemblyLinearVelocity = Vector3.new(av.X, -40, av.Z) end
+                if not Fly_Up and not Fly_Down and av.Y ~= 0 then
+                    hrp.AssemblyLinearVelocity = Vector3.new(av.X, 0, av.Z)
                 end
             else
                 workspace.Gravity = cfg.player.gravity
@@ -658,8 +700,8 @@ pcall(function()
             if type(v) == "function" and islclosure(v) then
                 local consts = getconstants(v)
                 if table.find(consts, "ScopeGui") then
-                    local orig = v
-                    hookfunction(v, function(...)
+                    local orig
+                    orig = hookfunction(v, function(...)
                         if cfg.combat.noSniperScopeGui then
                             return
                         end
@@ -896,9 +938,11 @@ lp.CharacterAdded:Connect(function(char)
     end
     char:WaitForChild("Humanoid").Died:Connect(function()
         if cfg.player.respawnDeathLoc then
-            local cf = char:GetModelCFrame()
+            local cf = char:GetPivot()
             lp.Character:FindFirstChildOfClass("Humanoid").Health = 0
-            repeat task.wait() until lp.Character and lp.Character:FindFirstChildOfClass("Humanoid") and lp.Character:FindFirstChildOfClass("Humanoid").Health > 0
+            local waitStart = os.clock()
+            repeat task.wait() until (lp.Character and lp.Character:FindFirstChildOfClass("Humanoid") and lp.Character:FindFirstChildOfClass("Humanoid").Health > 0) or os.clock() - waitStart > 10
+            if not (lp.Character and lp.Character:FindFirstChildOfClass("Humanoid")) then return end
             local timeout = os.time()
             repeat
                 lp.Character:PivotTo(CFrame.new(cf.Position))
@@ -938,20 +982,20 @@ pcall(function()
             end
         end
         if a.BulletEmitter and a.BulletEmitter.GravityVector then
-            a.BulletEmitter.GravityVector = cfg.combat.noBulletGravity and nil or Vector3.new(0, -workspace.Gravity / 10, 0)
+            a.BulletEmitter.GravityVector = cfg.combat.noBulletGravity and Vector3.zero or Vector3.new(0, -workspace.Gravity / 10, 0)
         end
     end)
 end)
 
 pcall(function()
     if cfg.combat.shootThroughForceField then
-        setconstant(client.bulletemitter.Update, 26, 0)
+        setConstTo("ffPass", client.bulletemitter.Update, 26, 0)
     end
 end)
 
 local MainESP, CullingSystem
 pcall(function()
-    MainESP, CullingSystem = loadstring(game:HttpGet('https://raw.githubusercontent.com/RiseBlox/MyMenu/main/libs/ESP.lua'))()
+    MainESP, CullingSystem = loadstring(game:HttpGet('https://raw.githubusercontent.com/RiseBlox/MyMenu/v2.0/libs/ESP.lua'))()
     MainESP.Options = {
         Enabled = false, Box = false, Health = false, Tracer = false,
         TracerOrigin = "Bottom", Name = false, Distance = false,
@@ -1029,11 +1073,11 @@ end)
 menuPlayer:Toggle("Anti Fall Injury",     "No fall damage.",                     false, function(v) cfg.player.noFall = v; local hrp = getHRP(); if hrp then if v then hrp:AddTag("NoFallDamage") else hrp:RemoveTag("NoFallDamage") end end end)
 menuPlayer:Toggle("Anti Skydiving",       "No paraglide slow fall.",             false, function(v) cfg.player.noSky = v end)
 menuPlayer:Toggle("Anti Ragdoll Stun",    "Disable stun ragdoll.",               false, function(v) cfg.player.noStun = v; pcall(function() client.settingss.Time.Stunned = v and 0 or 5; setupvalue(stunnedragdoll, 1, v and nil) end) end)
-menuPlayer:Toggle("Anti Injury Slow",     "No movement slow when injured.",      false, function(v) cfg.player.noInjurySlow = v; pcall(function() setconstant(walkspeedfun, 8, v and 1 or 0.5) end) end)
-menuPlayer:Toggle("Anti Crawling Slow",   "No movement slow when crawling.",     false, function(v) cfg.player.noCrawlSlow = v; pcall(function() setconstant(walkspeedfun, 16, v and 1 or 0.4) end) end)
-menuPlayer:Toggle("Anti Spotlight Slow",  "No slow in spotlight.",               false, function(v) cfg.player.noSpotlightSlow = v; pcall(function() setconstant(walkspeedfun, 35, v and 0 or 0.8) end) end)
+menuPlayer:Toggle("Anti Injury Slow",     "No movement slow when injured.",      false, function(v) cfg.player.noInjurySlow = v; pcall(function() if v then setConstTo("injurySlow", walkspeedfun, 8, 1) else restoreConst("injurySlow", walkspeedfun, 8) end end) end)
+menuPlayer:Toggle("Anti Crawling Slow",   "No movement slow when crawling.",     false, function(v) cfg.player.noCrawlSlow = v; pcall(function() if v then setConstTo("crawlSlow", walkspeedfun, 16, 1) else restoreConst("crawlSlow", walkspeedfun, 16) end end) end)
+menuPlayer:Toggle("Anti Spotlight Slow",  "No slow in spotlight.",               false, function(v) cfg.player.noSpotlightSlow = v; pcall(function() if v then setConstTo("spotSlow", walkspeedfun, 35, 0) else restoreConst("spotSlow", walkspeedfun, 35) end end) end)
 menuPlayer:Toggle("Anti Cell Wait",       "Auto-open cells around you.",         false, function(v) cfg.player.noCellWait = v end)
-menuPlayer:Toggle("No Circle Hold",       "Skip hold-circle inputs.",            false, function(v) cfg.player.noCircleWait = v; pcall(function() setconstant(updateplayer, 38, v and 0 or 0.5) end) end)
+menuPlayer:Toggle("No Circle Hold",       "Skip hold-circle inputs.",            false, function(v) cfg.player.noCircleWait = v; pcall(function() if v then setConstTo("circleHold", updateplayer, 38, 0) else restoreConst("circleHold", updateplayer, 38) end end) end)
 menuPlayer:Toggle("Enable Rolling", "Enables the roll system.", false, function(v)
     ReplicatedStorage:SetAttribute("RollingEnabled", v)
 end)
@@ -1070,8 +1114,6 @@ menuVehicle:Toggle("Anti Vehicle Hijack","Prevent hijack attempts.",       false
 menuVehicle:Toggle("Drive On Water",     "Drive on water surface.",        false, function(v) cfg.vehicle.driveOnWater = v end)
 menuVehicle:Toggle("Always Flip",        "Auto-flip when upside down.",    false, function(v) cfg.vehicle.autoFlip = v end)
 menuVehicle:Toggle("Instant Tow",        "Instantly tow vehicles.",        false, function(v) cfg.vehicle.instantTow = v end)
-menuVehicle:Toggle("Vehicle Flight",     "Fly current vehicle.",           false, function(v) cfg.vehicle.flight = v end)
-menuVehicle:Slider("Flight Speed",       "Speed while vehicle flies.",     0, 1000, 1, 10, function(v) cfg.vehicle.flightSpeed = v end)
 
 menuCar:Slider("Engine Speed",     "Set engine GarageEngineSpeed.",   1, 200, 1, 20,  function(v) cfg.vehicle.engineSpeed = v end)
 menuCar:Toggle("Apply Engine Speed","Apply engine speed change.",      false, function(v) cfg.vehicle.applyEngine = v end)
@@ -1087,19 +1129,17 @@ menuHeli:Slider("Engine Forward Speed", "Heli forward speed mult.", 0, 500, 1, 1
 menuHeli:Slider("Engine Vertical Speed","Heli vertical speed mult.", 0, 300, 1, 10, function(v) cfg.vehicle.heliVerticalSpeed = v / 10 end)
 menuHeli:Toggle("Apply Heli Modification","Apply heli speed changes.", false, function(v) cfg.vehicle.applyHeli = v end)
 menuHeli:Toggle("Instant Heli Pickup",   "Instantly pick up vehicles with heli.", false, function(v) cfg.vehicle.instantHeliPickup = v end)
-menuHeli:Toggle("Anti Heli Down",        "Prevent heli from being shot down.",   false, function(v) cfg.vehicle.antiHeliDown = v end)
-menuHeli:Toggle("Infinite Heli Height",  "Remove heli height cap.",              false, function(v) cfg.vehicle.infHeliHeight = v end)
 
-menuMoto:Slider("Speed Multiplier",      "Motorbike speed multiplier.",      0, 100, 1, 0, function(v) pcall(function() setconstant(client.alexchassis2.UpdateHQ, 76, 1.2 + v) end) end)
+menuMoto:Slider("Speed Multiplier",      "Motorbike speed multiplier.",      0, 100, 1, 0, function(v) pcall(function() setConstOffset("motoSpeed", client.alexchassis2.UpdateHQ, 76, v) end) end)
 menuMoto:Slider("Suspension Height Mult","Motorbike suspension height mult.",0, 50,  1, 0, function(v) pcall(function()
     local motorupdatewheel = getupvalue(client.alexchassis2.UpdateHQ, 16)
-    setconstant(motorupdatewheel, 16, v)
+    if v == 0 then restoreConst("motoSus", motorupdatewheel, 16) else setConstTo("motoSus", motorupdatewheel, 16, v) end
 end) end)
 
-menuTank:Slider("Tracks Height", "Raise tank tracks height.", 0, 50, 1, 0, function(v) pcall(function() setconstant(client.tankbinder._buildWheelWorld, 28, 5.3 + v) end) end)
+menuTank:Slider("Tracks Height", "Raise tank tracks height.", 0, 50, 1, 0, function(v) pcall(function() setConstOffset("tankTracks", client.tankbinder._buildWheelWorld, 28, v) end) end)
 
 menuVolt:Slider("Speed Multiplier",  "Volt speed multiplier.",  0, 25, 1, 0, function(v) cfg.vehicle.voltSpeedMult = v end)
-menuVolt:Slider("Wheel Height",      "Volt wheel height.",      0, 19, 1, 0, function(v) pcall(function() setconstant(client.vclasses.Volt.VehicleEnter, 30, 6.5 + v) end) end)
+menuVolt:Slider("Wheel Height",      "Volt wheel height.",      0, 19, 1, 0, function(v) pcall(function() setConstOffset("voltWheel", client.vclasses.Volt.VehicleEnter, 30, v) end) end)
 
 menuCombat:Submenu("Silent Aim",  "Silent aim settings.",   menuSilent)
 menuCombat:Submenu("Melee",       "Melee weapon settings.", menuMelee)
@@ -1110,12 +1150,9 @@ menuCombat:Toggle("Anti Equip Time",          "Instant weapon equip.",          
 menuCombat:Toggle("Bullet Criticals",         "All bullets are headshots.",          false, function(v) cfg.combat.alwaysHeadshot = v end)
 menuCombat:Toggle("Instant Bullet Hit",       "Bullets register instantly.",         false, function(v) cfg.combat.instantBulletHit = v end)
 menuCombat:Toggle("Shoot Through Wall",       "Bullets ignore wall collisions.",     false, function(v) cfg.combat.wallbang = v end)
-menuCombat:Toggle("Shoot Through Forcefield", "Bullets pass through forcefields.",  false, function(v) cfg.combat.shootThroughForceField = v; pcall(function() setconstant(client.bulletemitter.Update, 26, v and 0 or 1) end) end)
-menuCombat:Toggle("Increase Takedown Damage", "Boost melee takedown damage.",        false, function(v) cfg.combat.increaseTakedownDmg = v end)
-menuCombat:Toggle("Increase FF Damage",       "Boost forcefield damage.",            false, function(v) cfg.combat.increaseForceFieldDmg = v end)
-menuCombat:Toggle("Anti FF Misses",           "Forcefield projectiles always hit.",  false, function(v) cfg.combat.antiForceFieldMiss = v end)
+menuCombat:Toggle("Shoot Through Forcefield", "Bullets pass through forcefields.",  false, function(v) cfg.combat.shootThroughForceField = v; pcall(function() if v then setConstTo("ffPass", client.bulletemitter.Update, 26, 0) else restoreConst("ffPass", client.bulletemitter.Update, 26) end end) end)
 menuCombat:Toggle("Faster FF Reload",         "Forcefield reloads instantly.",       false, function(v) cfg.combat.fasterForceFieldReload = v end)
-menuCombat:Toggle("Rocket Instant Seek",      "Rockets lock on immediately.",        false, function(v) cfg.combat.rocketInstantSeek = v; pcall(function() client.rocketconsts.SEEKING_LOCK_MIN_DURATION = v and 0 or 2 end) end)
+menuCombat:Toggle("Rocket Instant Seek",      "Rockets lock on immediately.",        false, function(v) cfg.combat.rocketInstantSeek = v; pcall(function() client.rocketconsts.SEEKING_LOCK_MIN_DURATION = v and 0 or (ORIG_SEEK_LOCK or 2) end) end)
 menuCombat:Toggle("No Sniper Scope GUI",   "Hide scope overlay.",                 false, function(v) cfg.combat.noSniperScopeGui = v; client_utils.setSniperScopeGui(not v) end)
 menuCombat:Toggle("No Sniper Scope Blur",  "Remove scope blur effect.",           false, function(v) cfg.combat.noSniperScopeBlur = v; client_utils.setSniperScopeBlur(not v) end)
 menuCombat:Slider("Hitbox Radius",         "Melee/takedown hitbox size.",         3, 50, 1, 3, function(v) cfg.combat.hitboxRadius = v; client_utils.changeHitboxRadius(v) end)
@@ -1123,7 +1160,7 @@ menuCombat:Toggle("Free Pistol SWAT",         "Unlock SWAT pistol for free.",   
 menuCombat:Toggle("Fast Taser",               "No taser draw delay.",                false, function(v) cfg.combat.fastTaser = v end)
 menuCombat:Toggle("No Bullet Gravity",        "Bullets travel perfectly straight.",  false, function(v) cfg.combat.noBulletGravity = v end)
 menuCombat:Toggle("Anti Smoke Effect",        "Remove smoke grenade visuals.",       false, function(v) cfg.combat.antiSmokeGrenadeEffect = v; pcall(function() if v then hookfunction(client.smokegrenadeitem._playExplosionFx, function() end) else restorefunction(client.smokegrenadeitem._playExplosionFx) end end) end)
-menuCombat:Toggle("Anti Smoke Limit",         "Throw unlimited smoke grenades.",     false, function(v) cfg.combat.antiSmokeGrenadeLimit = v; pcall(function() setconstant(client.gethrowablesmokegrenade, 6, v and 0 or 1) end) end)
+menuCombat:Toggle("Anti Smoke Limit",         "Throw unlimited smoke grenades.",     false, function(v) cfg.combat.antiSmokeGrenadeLimit = v; pcall(function() if v then setConstTo("smokeLimit", client.gethrowablesmokegrenade, 6, 0) else restoreConst("smokeLimit", client.gethrowablesmokegrenade, 6) end end) end)
 menuCombat:Toggle("Arrest Aura",              "Auto-arrest nearest player.",         false, function(v) cfg.combat.arrestAura = v end)
 menuCombat:Toggle("Get Guns On Respawn",      "Auto-equip all owned guns on spawn.", false, function(v) cfg.combat.getWeaponOnRespawn = v end)
 menuCombat:Button("Get All Weapons",          "Fire all ClickDetectors (pickup).",   function()
@@ -1152,6 +1189,7 @@ menuSilent:Toggle("Wall Check",      "Skip targets behind walls.",     false, fu
 menuSilent:Toggle("Include Taser",   "Silent aim works with taser.",   false, function(v) cfg.combat.silentAim.includeTaser = v end)
 menuSilent:Toggle("Include Plasma",  "Silent aim works with plasma.",  false, function(v) cfg.combat.silentAim.includePlasma = v end)
 menuSilent:Slider("FOV Radius",      "Snap radius in pixels.",         10, 1000, 1, 50, function(v) cfg.combat.silentAim.radius = v end)
+menuSilent:Toggle("Show FOV",       "Draw the FOV ring at screen center.", false, function(v) cfg.combat.silentAim.showFov = v end)
 
 menuMelee:Toggle("No Reload Time",  "Remove melee reload time.",   false, function(v) 
     cfg.combat.melee.noReloadTime = v
@@ -1193,13 +1231,21 @@ menuMisc:Toggle("Open All Sewers",       "Loop open all sewer hatches.",      fa
 menuMisc:Toggle("Break Prison Elevator", "Spam prison elevator call.",        false, function(v) cfg.misc.breakPrisonElevator = v end)
 menuMisc:Toggle("Disable Lasers",        "Disable barbed wire lasers.",       false, function(v) cfg.misc.disableLasers = v end)
 menuMisc:Toggle("Disable Home Turret",   "Home turrets don't target you.",    false, function(v) cfg.misc.disableHomeTurret = v;   pcall(function() if v then hookfunction(client.getnearestplayer, function() return nil end) else restorefunction(client.getnearestplayer) end end) end)
-menuMisc:Toggle("Disable Military Turret","Military turrets stop firing.",    false, function(v) cfg.misc.disableMilitaryTurret = v;pcall(function() client.militaryturretconst.FIRE_RATE = v and 9e9 or 0.1 end) end)
-menuMisc:Toggle("Disable Guard Damage",  "Guards deal no damage to you.",     false, function(v) cfg.misc.disableGuardDamage = v;  pcall(function() setconstant(client.guardnpcbinder._onItemEquipped, 8, v and "yeafuckyou" or "IgnoreLocalPlayer") end) end)
+menuMisc:Toggle("Disable Military Turret","Military turrets stop firing.",    false, function(v) cfg.misc.disableMilitaryTurret = v;pcall(function() client.militaryturretconst.FIRE_RATE = v and 9e9 or (ORIG_FIRE_RATE or 0.1) end) end)
+menuMisc:Toggle("Disable Guard Damage",  "Guards deal no damage to you.",     false, function(v) cfg.misc.disableGuardDamage = v;  pcall(function() if v then setConstTo("guardDmg", client.guardnpcbinder._onItemEquipped, 8, "yeafuckyou") else restoreConst("guardDmg", client.guardnpcbinder._onItemEquipped, 8) end end) end)
 
-menuOilRig:Toggle("Disable Turret",      "Oil rig turret stops shooting.",    false, function(v) pcall(function() setconstant(client.turret.ShootLaser, 31, v and 9e9 or 0.5) end) end)
+menuOilRig:Toggle("Disable Turret",      "Oil rig turret stops shooting.",    false, function(v) pcall(function() if v then setConstTo("oilTurret", client.turret.ShootLaser, 31, 9e9) else restoreConst("oilTurret", client.turret.ShootLaser, 31) end end) end)
 menuOilRig:Toggle("Disable Self Destruct","Prevent oil rig explosion.",        false, function(v) if client.oilexplosion then client.oilexplosion.Name = v and "plainrocky123" or "Explosion" end end)
 
-menuCargo:Toggle("Disable Turret",       "Cargo ship turret stops firing.",   false, function(v) pcall(function() setconstant(client.turret.ShootRocket, 16, v and "yousuck" or "Launch") end) end)
+menuCargo:Toggle("Disable Turret",       "Cargo ship turret stops firing.",   false, function(v) pcall(function() if v then setConstTo("cargoTurret", client.turret.ShootRocket, 16, "yousuck") else restoreConst("cargoTurret", client.turret.ShootRocket, 16) end end) end)
+
+getgenv().MyMenuUnload = function()
+    for key, ref in pairs(ORIG_CONST_REF) do
+        local base = ORIG_CONST[key]
+        if base ~= nil and ref.fn then pcall(setconstant, ref.fn, ref.idx, base) end
+    end
+    if FOVCircle then pcall(function() FOVCircle:Remove() end) end
+end
 
 local menuKeybinds = ui:NewMenu("KEYBINDS")
 menuHome:Submenu("Keybinds", "View menu keybinds.", menuKeybinds)
